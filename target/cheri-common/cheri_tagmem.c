@@ -40,6 +40,7 @@
 // XXX: use hbitmap? Or a different data structure?
 #include "qemu/bitmap.h"
 #include "glib/ghash.h"
+#include "hw/mem/sol_pmem.h"   /* Solace pmem store-policy (trap/strip) */
 
 #if defined(TARGET_MIPS)
 #include "cheri_utils.h"
@@ -269,11 +270,23 @@ void *cheri_tagmem_for_addr(CPUArchState *env, target_ulong vaddr,
 {
 
     if (unlikely(!ram || !ram->cheri_tags)) {
-        /* Tags stored here are effectively cleared (unless they should trap) */
-        if (!(*prot & PAGE_SC_TRAP)) {
+        /*
+         * Tagless medium. By default a capability store strips the tag (PAGE_SC_CLEAR)
+         * — what real tagless NVDIMM does (the tag bit simply has nowhere to live, so
+         * the value reloads as non-capability data). The Solace persistent-memory
+         * region can instead TRAP (pmem-store-policy=trap) so a capability store is
+         * refused rather than silently losing authority. Either way a live capability
+         * cannot be persisted to tagless media — which is why Solace persists MAC'd
+         * descriptors and re-mints, not raw capabilities.
+         */
+        bool is_pmem = ram && strstr(ram->idstr, "solace.pmem") != NULL;
+        bool pmem_trap = is_pmem && sol_pmem_policy() == SOL_PMEM_TRAP;
+        if (pmem_trap) {
+            *prot |= PAGE_SC_TRAP;
+        } else if (!(*prot & PAGE_SC_TRAP)) {
             *prot |= PAGE_SC_CLEAR;
         }
-        if (tag_write) {
+        if (tag_write && !is_pmem) {
             error_report("Attempting change tag bit on memory without tags:");
             error_report("%s: vaddr=0x%jx -> %s+0x%jx", __func__,
                          (uintmax_t)vaddr, ram ? ram->idstr : NULL,

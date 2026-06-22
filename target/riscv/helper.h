@@ -1160,3 +1160,6 @@ DEF_HELPER_5(divs_i128, tl, env, tl, tl, tl, tl)
 DEF_HELPER_5(remu_i128, tl, env, tl, tl, tl, tl)
 DEF_HELPER_5(rems_i128, tl, env, tl, tl, tl, tl)
 #endif
+
+/* Solace persistent-memory domain: fence = the durability barrier. */
+DEF_HELPER_1(sol_pmem_fence, void, env)

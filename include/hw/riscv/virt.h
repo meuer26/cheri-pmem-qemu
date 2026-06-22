@@ -54,6 +54,15 @@ struct RISCVVirtState {
     bool have_aclint;
     RISCVVirtAIAType aia_type;
     int aia_guests;
+
+    /* Solace persistent-memory region (see hw/mem/sol_pmem.c). Unset => disabled. */
+    char *pmem_file;          /* backing file path                                  */
+    char *pmem_base_str;      /* guest physical base (hex), default 0x80800000      */
+    char *pmem_size_str;      /* size, default 256M                                 */
+    char *pmem_tags;          /* untagged | tagged-volatile | tagged-persistent     */
+    char *pmem_persist;       /* adr | eadr                                         */
+    char *pmem_store_policy;  /* trap | strip                                       */
+    char *pmem_crash_at;      /* "flush:N" to power-cut after the Nth flush          */
 };
 
 enum {

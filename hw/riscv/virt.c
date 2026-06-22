@@ -44,6 +44,8 @@
 #include "hw/pci/pci.h"
 #include "hw/pci-host/gpex.h"
 #include "hw/display/ramfb.h"
+#include "hw/mem/sol_pmem.h"   /* Solace persistent-memory region */
+#include "qemu/cutils.h"
 
 /*
  * The virt machine physical address space used by some of the devices
@@ -1156,6 +1158,10 @@ static DeviceState *virt_create_aia(RISCVVirtAIAType aia_type, int aia_guests,
     return aplic_m;
 }
 
+static void virt_create_pmem(RISCVVirtState *s, MemoryRegion *sysmem,
+                             const MemMapEntry *memmap, uint64_t ram_size);
+static void virt_fdt_add_pmem(RISCVVirtState *s);
+
 static void virt_machine_init(MachineState *machine)
 {
     const MemMapEntry *memmap = virt_memmap;
@@ -1296,9 +1302,15 @@ static void virt_machine_init(MachineState *machine)
     memory_region_add_subregion(system_memory, memmap[VIRT_DRAM].base,
         machine->ram);
 
+    /* Solace persistent-memory region (separate medium above main RAM). */
+    virt_create_pmem(s, system_memory, memmap, machine->ram_size);
+
     /* create device tree */
     create_fdt(s, memmap, machine->ram_size, machine->kernel_cmdline,
                riscv_is_32bit(&s->soc[0]));
+
+    /* advertise the pmem region so firmware/kernel discover it via the DT */
+    virt_fdt_add_pmem(s);
 
     /* boot rom */
     memory_region_init_rom(mask_rom, NULL, "riscv_virt_board.mrom",
@@ -1497,6 +1509,127 @@ static void virt_set_aclint(Object *obj, bool value, Error **errp)
     s->have_aclint = value;
 }
 
+/* ---- Solace persistent-memory region: machine properties + wiring ---------- */
+
+#define VIRT_PMEM_STR_PROP(field)                                              \
+static char *virt_get_##field(Object *obj, Error **errp)                       \
+{                                                                             \
+    RISCVVirtState *s = RISCV_VIRT_MACHINE(obj);                              \
+    return g_strdup(s->field ? s->field : "");                               \
+}                                                                             \
+static void virt_set_##field(Object *obj, const char *val, Error **errp)      \
+{                                                                             \
+    RISCVVirtState *s = RISCV_VIRT_MACHINE(obj);                              \
+    g_free(s->field);                                                        \
+    s->field = g_strdup(val);                                                \
+}
+
+VIRT_PMEM_STR_PROP(pmem_file)
+VIRT_PMEM_STR_PROP(pmem_base_str)
+VIRT_PMEM_STR_PROP(pmem_size_str)
+VIRT_PMEM_STR_PROP(pmem_tags)
+VIRT_PMEM_STR_PROP(pmem_persist)
+VIRT_PMEM_STR_PROP(pmem_store_policy)
+VIRT_PMEM_STR_PROP(pmem_crash_at)
+
+/* Create the Solace pmem region from the machine properties (no-op if no file). */
+static void virt_create_pmem(RISCVVirtState *s, MemoryRegion *sysmem,
+                             const MemMapEntry *memmap, uint64_t ram_size)
+{
+    if (!s->pmem_file || !*s->pmem_file) {
+        return;
+    }
+
+    uint64_t base = 0x80800000ULL, size = 256ULL * 1024 * 1024;
+    if (s->pmem_base_str && *s->pmem_base_str &&
+        qemu_strtou64(s->pmem_base_str, NULL, 0, &base)) {
+        error_report("pmem-base: invalid value '%s'", s->pmem_base_str);
+        exit(1);
+    }
+    if (s->pmem_size_str && *s->pmem_size_str &&
+        qemu_strtosz(s->pmem_size_str, NULL, &size)) {
+        error_report("pmem-size: invalid value '%s'", s->pmem_size_str);
+        exit(1);
+    }
+
+    /* The pmem window may sit INSIDE main RAM (Solace's store is at 0x80800000, a
+     * window within the address space). sol_pmem_create() overlays it at higher
+     * priority, so that range becomes persistent/tagless while the rest of RAM stays
+     * volatile — exactly Solace's layout. Just sanity-check it is within reach. */
+    if (base < memmap[VIRT_DRAM].base) {
+        error_report("pmem-base 0x%" PRIx64 " is below RAM base 0x%" HWADDR_PRIx,
+                     base, memmap[VIRT_DRAM].base);
+        exit(1);
+    }
+    if (base + size > memmap[VIRT_DRAM].base + ram_size) {
+        info_report("sol_pmem: pmem window extends beyond -m RAM; ensure -m covers "
+                    "[0x%" HWADDR_PRIx ", 0x%" PRIx64 ")",
+                    memmap[VIRT_DRAM].base, base + size);
+    }
+
+    SolPmemTagMode tags = SOL_PMEM_UNTAGGED;
+    if (s->pmem_tags && *s->pmem_tags) {
+        if (!strcmp(s->pmem_tags, "untagged"))               tags = SOL_PMEM_UNTAGGED;
+        else if (!strcmp(s->pmem_tags, "tagged-volatile"))   tags = SOL_PMEM_TAGGED_VOLATILE;
+        else if (!strcmp(s->pmem_tags, "tagged-persistent")) tags = SOL_PMEM_TAGGED_PERSISTENT;
+        else { error_report("pmem-tags: expected untagged|tagged-volatile|"
+                            "tagged-persistent"); exit(1); }
+    }
+
+    SolPmemPersistMode persist = SOL_PMEM_ADR;
+    if (s->pmem_persist && *s->pmem_persist) {
+        if (!strcmp(s->pmem_persist, "adr"))       persist = SOL_PMEM_ADR;
+        else if (!strcmp(s->pmem_persist, "eadr")) persist = SOL_PMEM_EADR;
+        else { error_report("persistence: expected adr|eadr"); exit(1); }
+    }
+
+    SolPmemStorePolicy policy = SOL_PMEM_TRAP;
+    if (s->pmem_store_policy && *s->pmem_store_policy) {
+        if (!strcmp(s->pmem_store_policy, "trap"))       policy = SOL_PMEM_TRAP;
+        else if (!strcmp(s->pmem_store_policy, "strip")) policy = SOL_PMEM_STRIP;
+        else { error_report("pmem-store-policy: expected trap|strip"); exit(1); }
+    }
+
+    int64_t crash_at = -1;
+    if (s->pmem_crash_at && !strncmp(s->pmem_crash_at, "flush:", 6)) {
+        uint64_t n;
+        if (qemu_strtou64(s->pmem_crash_at + 6, NULL, 0, &n)) {
+            error_report("crash-at: expected flush:N"); exit(1);
+        }
+        crash_at = (int64_t)n;
+    }
+
+    Error *err = NULL;
+    if (sol_pmem_create(sysmem, s->pmem_file, base, size, tags, persist,
+                        policy, crash_at, &err) < 0) {
+        error_report_err(err);
+        exit(1);
+    }
+}
+
+/* Emit a device-tree node so firmware/kernel discover the store the real way. */
+static void virt_fdt_add_pmem(RISCVVirtState *s)
+{
+    hwaddr base; uint64_t size;
+    if (!sol_pmem_info(&base, &size)) {
+        return;
+    }
+    MachineState *mc = MACHINE(s);
+    char *nodename = g_strdup_printf("/pmem@%" HWADDR_PRIx, base);
+    qemu_fdt_add_subnode(mc->fdt, nodename);
+    /* Linux pmem-region binding: no "volatile" property => non-volatile (persistent). */
+    qemu_fdt_setprop_string(mc->fdt, nodename, "compatible", "pmem-region");
+    qemu_fdt_setprop_cells(mc->fdt, nodename, "reg", base >> 32, base,
+                           size >> 32, size);
+    qemu_fdt_setprop(mc->fdt, nodename, "no-map", NULL, 0);
+    /* Solace-specific discovery hints (the kernel reads these). */
+    qemu_fdt_setprop_string(mc->fdt, nodename, "solace,tag-mode",
+                            s->pmem_tags ? s->pmem_tags : "untagged");
+    qemu_fdt_setprop_string(mc->fdt, nodename, "solace,persistence",
+                            s->pmem_persist ? s->pmem_persist : "adr");
+    g_free(nodename);
+}
+
 static void virt_machine_class_init(ObjectClass *oc, void *data)
 {
     char str[128];
@@ -1534,6 +1667,37 @@ static void virt_machine_class_init(ObjectClass *oc, void *data)
     sprintf(str, "Set number of guest MMIO pages for AIA IMSIC. Valid value "
                  "should be between 0 and %d.", VIRT_IRQCHIP_MAX_GUESTS);
     object_class_property_set_description(oc, "aia-guests", str);
+
+    /* Solace persistent-memory region. */
+    object_class_property_add_str(oc, "pmem-file",
+                                  virt_get_pmem_file, virt_set_pmem_file);
+    object_class_property_set_description(oc, "pmem-file",
+        "Backing file for the Solace persistent-memory region (enables it).");
+    object_class_property_add_str(oc, "pmem-base",
+                                  virt_get_pmem_base_str, virt_set_pmem_base_str);
+    object_class_property_set_description(oc, "pmem-base",
+        "Guest physical base of the pmem region (default 0x80800000).");
+    object_class_property_add_str(oc, "pmem-size",
+                                  virt_get_pmem_size_str, virt_set_pmem_size_str);
+    object_class_property_set_description(oc, "pmem-size",
+        "Size of the pmem region (default 256M).");
+    object_class_property_add_str(oc, "pmem-tags",
+                                  virt_get_pmem_tags, virt_set_pmem_tags);
+    object_class_property_set_description(oc, "pmem-tags",
+        "Tag domain: untagged (default), tagged-volatile, tagged-persistent.");
+    object_class_property_add_str(oc, "persistence",
+                                  virt_get_pmem_persist, virt_set_pmem_persist);
+    object_class_property_set_description(oc, "persistence",
+        "Persistence domain: adr (default) or eadr.");
+    object_class_property_add_str(oc, "pmem-store-policy",
+                                  virt_get_pmem_store_policy,
+                                  virt_set_pmem_store_policy);
+    object_class_property_set_description(oc, "pmem-store-policy",
+        "Tagged store into tagless pmem: trap (default) or strip.");
+    object_class_property_add_str(oc, "crash-at",
+                                  virt_get_pmem_crash_at, virt_set_pmem_crash_at);
+    object_class_property_set_description(oc, "crash-at",
+        "Power-cut the pmem domain after the Nth flush (form: flush:N).");
 }
 
 static const TypeInfo virt_machine_typeinfo = {

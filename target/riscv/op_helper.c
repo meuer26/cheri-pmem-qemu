@@ -23,6 +23,7 @@
 #include "qemu/main-loop.h"
 #include "exec/exec-all.h"
 #include "exec/helper-proto.h"
+#include "hw/mem/sol_pmem.h"   /* Solace persistent-memory domain (CBO.FLUSH hook) */
 #ifdef TARGET_CHERI
 #include "cheri-helper-utils.h"
 #include "cheri_tagmem.h"
@@ -331,11 +332,29 @@ static void check_zicbom_access(CPURISCVState *env,
     probe_write(env, address, cbomlen, mmu_idx, ra);
 }
 
+/* Solace persistent-memory domain: a fence is the durability barrier — propagate
+ * pmem pages dirtied since the last fence to the durable medium. No-op if no region. */
+void helper_sol_pmem_fence(CPURISCVState *env)
+{
+    (void)env;
+    sol_pmem_on_fence();
+}
+
 void helper_cbo_clean_flush(CPURISCVState *env, target_ulong address)
 {
     uintptr_t ra = GETPC();
     check_zicbo_envcfg(env, MENVCFG_CBCFE, ra);
     check_zicbom_access(env, address, ra);
+
+    /* Solace persistence domain: push this cache line to the durable medium. */
+    {
+        uint16_t blk = env_archcpu(env)->cfg.cbom_blocksize;
+        target_ulong a = address & ~(target_ulong)(blk - 1);
+        hwaddr page = cpu_get_phys_page_debug(env_cpu(env), a);
+        hwaddr pa = (page == (hwaddr)-1)        /* Bare/M-mode: vaddr == paddr */
+                    ? a : ((page & TARGET_PAGE_MASK) | (a & ~TARGET_PAGE_MASK));
+        sol_pmem_on_flush(pa, blk);
+    }
 
     /* We don't emulate the cache-hierarchy, so we're done. */
 }
@@ -373,6 +392,16 @@ void helper_cbo_clean_flush_cap(CPURISCVState *env, uint32_t addr_reg)
         raise_cheri_exception(env, CapEx_LengthViolation, auth_reg);
     }
     check_zicbom_access(env, address, _host_return_address);
+
+    /* Solace persistence domain: push this cache line to the durable medium. */
+    {
+        hwaddr page = cpu_get_phys_page_debug(env_cpu(env), address);
+        hwaddr pa = (page == (hwaddr)-1)        /* Bare/M-mode: vaddr == paddr */
+                    ? address
+                    : ((page & TARGET_PAGE_MASK) | (address & ~TARGET_PAGE_MASK));
+        sol_pmem_on_flush(pa, cbomlen);
+    }
+
     /* We don't emulate the cache-hierarchy, so we're done. */
 }
 #endif

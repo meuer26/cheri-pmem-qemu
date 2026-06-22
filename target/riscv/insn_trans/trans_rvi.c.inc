@@ -901,6 +901,8 @@ static bool trans_fence(DisasContext *ctx, arg_fence *a)
 {
     /* FENCE is a full memory barrier. */
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
+    /* Solace: a fence is also the persistent-memory durability barrier. */
+    gen_helper_sol_pmem_fence(cpu_env);
     return true;
 }
 

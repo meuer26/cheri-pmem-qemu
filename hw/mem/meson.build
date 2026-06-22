@@ -7,3 +7,6 @@ mem_ss.add(when: 'CONFIG_NVDIMM', if_true: files('nvdimm.c'))
 softmmu_ss.add_all(when: 'CONFIG_MEM_DEVICE', if_true: mem_ss)
 
 softmmu_ss.add(when: 'CONFIG_SPARSE_MEM', if_true: files('sparse-mem.c'))
+
+# Solace persistent-memory domain (CHERI + pmem faithful emulation)
+softmmu_ss.add(files('sol_pmem.c'))
